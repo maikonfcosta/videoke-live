@@ -24,6 +24,9 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
 #singers{color:#80ed99;font-size:20px;margin-top:10px}
 #bar{position:absolute;left:0;bottom:0;width:100%;box-sizing:border-box;padding:12px 28px;background:rgba(26,16,51,.85);font-size:24px;z-index:6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #toast{position:absolute;top:20px;left:50%;transform:translateX(-50%);background:#e63946;color:#fff;padding:12px 24px;border-radius:10px;font-size:22px;z-index:10;display:none;box-shadow:0 4px 15px rgba(0,0,0,.5)}
+#audio-banner{position:absolute;top:18px;left:24px;z-index:12;display:none;background:#ffb703;color:#1a1033;padding:10px 18px;border-radius:10px;font-size:20px;font-weight:700;cursor:pointer;box-shadow:0 4px 15px rgba(0,0,0,.5)}
+#mic-live{display:inline-block;width:12px;height:12px;border-radius:50%;background:#6c5a99;margin-right:8px;vertical-align:middle}
+#mic-live.on{background:#80ed99;box-shadow:0 0 10px #80ed99}
 
 /* Modal de Pontuação (Videokê Score) */
 #score-modal{position:absolute;top:0;left:0;width:100%;height:100%;z-index:20;background:radial-gradient(circle, rgba(42,27,77,0.96) 0%, rgba(15,8,30,0.98) 100%);display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;box-sizing:border-box;padding:20px}
@@ -38,6 +41,7 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
 </style></head><body>
 <div id="player"></div>
 <div id="toast"></div>
+<div id="audio-banner">🔊 Pressione OK ou clique na tela para ativar o som do microfone</div>
 
 <!-- Badge Flutuante de QR Code na TV (visível durante as músicas) -->
 <div id="qr-corner">
@@ -69,13 +73,18 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
   <div id="warn"></div>
   <button id="start">Iniciar</button>
 </div>
-<div id="bar"></div>
+<div id="bar"><span id="mic-live"></span><span id="bar-text"></span></div>
 <script src="/vendor/qrcode.js"></script>
+<script src="/vendor/scoring.js"></script>
 <script>
 (function () {
   var $ = function (i) { return document.getElementById(i); };
   var ws, room = '----', started = false, ready = false, player, curN = null, now = null, queue = [];
-  var peers = {}, audios = {}, analysers = {}, voz = {}, musica = 100, hasRTC = !!(window.RTCPeerConnection || window.webkitRTCPeerConnection);
+  var peers = {}, audios = {}, sources = {}, gains = {}, compressors = {}, analysers = {}, voz = {}, musica = 70;
+  var wsPlayNext = {}, audioAcked = {}, hasRTC = !!(window.RTCPeerConnection || window.webkitRTCPeerConnection);
+  var VOICE_GAIN_BOOST = 1.6;
+  var isSongPlaying = false;
+  var voiceActiveNow = false;
   var ICE = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -119,9 +128,9 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
   var samplingInterval = null;
   var totalSamples = 0;
   var activeVoiceSamples = 0;
-  var volumeSum = 0;
-  var freqVarianceCount = 0;
-  var lastFreqPeak = 0;
+  var vocalEnergySum = 0;
+  var pitchShifts = 0;
+  var lastPeakBin = 0;
   var scoreCountdownTimer = null;
 
   function tx(m) {
@@ -174,15 +183,66 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     }, 6000);
   }
 
+  function updateAudioBanner() {
+    var banner = $('audio-banner');
+    if (!banner) return;
+    banner.style.display = (started && audioCtx && audioCtx.state === 'suspended') ? 'block' : 'none';
+  }
+
   function getAudioContext() {
     if (!audioCtx) {
       var Ctx = window.AudioContext || window.webkitAudioContext;
-      if (Ctx) audioCtx = new Ctx();
+      if (Ctx) {
+        audioCtx = new Ctx();
+        audioCtx.onstatechange = updateAudioBanner;
+      }
     }
     if (audioCtx && audioCtx.state === 'suspended') {
-      audioCtx.resume();
+      try {
+        var r = audioCtx.resume();
+        if (r && r.then) r.then(updateAudioBanner).catch(function () { updateAudioBanner(); });
+      } catch (e) {}
     }
+    updateAudioBanner();
     return audioCtx;
+  }
+
+  function unlockAudio() {
+    getAudioContext();
+    for (var id in audios) {
+      try {
+        var p = audios[id].play();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
+    }
+  }
+
+  function ensureSingerGraph(id) {
+    var ctx = getAudioContext();
+    if (!ctx) return null;
+    if (gains[id] && analysers[id]) {
+      return { gain: gains[id], analyser: analysers[id] };
+    }
+    var g = ctx.createGain();
+    g.gain.value = (voz[id] != null ? voz[id] : 1) * VOICE_GAIN_BOOST;
+    var an = ctx.createAnalyser();
+    an.fftSize = 512;
+    an.smoothingTimeConstant = 0.5;
+
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+      var comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.ratio.value = 6;
+      g.connect(comp);
+      comp.connect(an);
+      compressors[id] = comp;
+    } else {
+      g.connect(an);
+    }
+    an.connect(ctx.destination);
+    gains[id] = g;
+    analysers[id] = an;
+    return { gain: g, analyser: an };
   }
 
   function playFanfare() {
@@ -211,56 +271,49 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     stopVoiceSampling();
     totalSamples = 0;
     activeVoiceSamples = 0;
-    volumeSum = 0;
-    freqVarianceCount = 0;
-    lastFreqPeak = 0;
+    vocalEnergySum = 0;
+    pitchShifts = 0;
+    lastPeakBin = 0;
 
     samplingInterval = setInterval(function () {
-      if (!now) return;
-      totalSamples++;
-
-      var totalEnergy = 0;
+      var bestEnergy = 0;
       var anyActive = false;
-      var maxPeak = 0;
-      var peakIdx = 0;
-      var analyserCount = 0;
+      var bestPeakBin = 0;
+      var sr = (audioCtx && audioCtx.sampleRate) ? audioCtx.sampleRate : 48000;
 
       for (var id in analysers) {
         var an = analysers[id];
         if (!an) continue;
-        analyserCount++;
 
-        var bufferLength = an.frequencyBinCount;
-        var dataArray = new Uint8Array(bufferLength);
+        var dataArray = new Uint8Array(an.frequencyBinCount);
         an.getByteFrequencyData(dataArray);
+        var frame = window.VideokeScoring
+          ? window.VideokeScoring.measureVocalFrame(dataArray, sr, an.fftSize)
+          : { vocalEnergy: 0, peakBin: 0, isActive: false };
 
-        var sum = 0;
-        for (var i = 0; i < bufferLength; i++) {
-          var val = dataArray[i];
-          sum += val;
-          if (val > maxPeak) {
-            maxPeak = val;
-            peakIdx = i;
-          }
+        if (frame.vocalEnergy > bestEnergy) {
+          bestEnergy = frame.vocalEnergy;
+          bestPeakBin = frame.peakBin;
         }
-        var avgEnergy = sum / bufferLength;
-        totalEnergy += avgEnergy;
-        if (avgEnergy > 12) {
+        if (frame.isActive) {
           anyActive = true;
         }
       }
 
-      if (analyserCount === 0) return;
+      voiceActiveNow = anyActive;
+      var dot = $('mic-live');
+      if (dot) dot.className = anyActive ? 'on' : '';
 
-      var combinedEnergy = totalEnergy / analyserCount;
-      volumeSum += combinedEnergy;
+      if (!now || !isSongPlaying) return;
+      totalSamples++;
 
       if (anyActive) {
         activeVoiceSamples++;
-        if (Math.abs(peakIdx - lastFreqPeak) > 2) {
-          freqVarianceCount++;
+        vocalEnergySum += bestEnergy;
+        if (lastPeakBin > 0 && Math.abs(bestPeakBin - lastPeakBin) >= 2) {
+          pitchShifts++;
         }
-        lastFreqPeak = peakIdx;
+        lastPeakBin = bestPeakBin;
       }
     }, 250);
   }
@@ -270,50 +323,22 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       clearInterval(samplingInterval);
       samplingInterval = null;
     }
+    voiceActiveNow = false;
+    var dot = $('mic-live');
+    if (dot) dot.className = '';
   }
 
   function calculateScore() {
     stopVoiceSampling();
-    var score = 85; // Base inicial
-    var badge = 'Show!';
-    var msg = 'Parabéns pela apresentação!';
-
-    if (totalSamples > 8) {
-      var participationRate = activeVoiceSamples / totalSamples; // % cantando
-      var avgVolume = volumeSum / totalSamples;
-
-      // Cálculo ponderado
-      var base = 50;
-      var participationScore = Math.min(30, participationRate * 40);
-      var dynamicsScore = Math.min(15, (avgVolume / 20) * 15);
-      var varietyScore = Math.min(10, (freqVarianceCount / 10) * 10);
-
-      score = Math.round(base + participationScore + dynamicsScore + varietyScore);
-      if (participationRate < 0.08) {
-        score = Math.max(50, Math.min(68, score - 15));
-      }
-    } else {
-      // Música curta ou pulada: nota aleatória amigável
-      score = 80 + Math.floor(Math.random() * 16);
+    if (window.VideokeScoring) {
+      return window.VideokeScoring.computeVideokeScore({
+        totalSamples: totalSamples,
+        activeVoiceSamples: activeVoiceSamples,
+        vocalEnergySum: vocalEnergySum,
+        pitchShifts: pitchShifts
+      });
     }
-
-    score = Math.min(100, Math.max(50, score));
-
-    if (score >= 95) {
-      badge = '🌟 SUPERSTAR! 🌟';
-      msg = 'Show impecável! O palco é seu!';
-    } else if (score >= 88) {
-      badge = '🎤 MANDOU MUITO BEM! 🎤';
-      msg = 'Afinadíssimo! A galera vibrou junto!';
-    } else if (score >= 78) {
-      badge = '🎶 BOA APRESENTAÇÃO! 🎶';
-      msg = 'Cheio de ritmo e energia! Muito bom!';
-    } else {
-      badge = '🚿 VALEU A CORAGEM! 🚿';
-      msg = 'O importante é a diversão! Mais um ensaio no chuveiro e fica perfeito!';
-    }
-
-    return { score: score, badge: badge, msg: msg };
+    return { score: 0, badge: '🔇 SEM VOZ DETECTADA', msg: 'Nenhum áudio chegou do microfone!' };
   }
 
   function displayScore(result) {
@@ -327,18 +352,18 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     var currentNum = 0;
     $('score-num').textContent = '0';
     modal.style.display = 'flex';
-    playFanfare();
-
-    // Animação de número subindo
-    var stepTime = Math.max(10, Math.floor(1000 / targetScore));
-    var counterInterval = setInterval(function () {
-      currentNum += 2;
-      if (currentNum >= targetScore) {
-        currentNum = targetScore;
-        clearInterval(counterInterval);
-      }
-      $('score-num').textContent = currentNum;
-    }, stepTime);
+    if (targetScore > 0) {
+      playFanfare();
+      var stepTime = Math.max(10, Math.floor(1000 / targetScore));
+      var counterInterval = setInterval(function () {
+        currentNum += 2;
+        if (currentNum >= targetScore) {
+          currentNum = targetScore;
+          clearInterval(counterInterval);
+        }
+        $('score-num').textContent = currentNum;
+      }, stepTime);
+    }
 
     // Contagem regressiva de 7s
     var secondsLeft = 7;
@@ -381,7 +406,7 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       $('singers').textContent = '';
     }
 
-    $('bar').textContent = (now ? '♪ ' + now.title + ' (' + now.by + ')' : 'Nenhuma música tocando') +
+    $('bar-text').textContent = (now ? '♪ ' + now.title + ' (' + now.by + ')' : 'Nenhuma música tocando') +
       (queue.length ? '  •  Próximas: ' + queue.map(function (q) { return q.title; }).join(' / ') : '') +
       '  •  Sala ' + room + (singersList.length ? ' (' + singersList.length + ' cantores)' : '');
   }
@@ -390,12 +415,14 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     if (!ready || !started) return;
     if (!now) {
       curN = null;
+      isSongPlaying = false;
       stopVoiceSampling();
       if (player && player.stopVideo) player.stopVideo();
       return;
     }
     if (now.n === curN) return;
     curN = now.n;
+    isSongPlaying = false;
     $('score-modal').style.display = 'none';
     if (scoreCountdownTimer) clearInterval(scoreCountdownTimer);
     startVoiceSampling();
@@ -425,13 +452,16 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
           e.target.playVideo();
         },
         onStateChange: function (e) {
+          isSongPlaying = (e.data === 1);
           // Quando a música termina no YouTube
           if (e.data === 0) {
+            isSongPlaying = false;
             var scoreResult = calculateScore();
             displayScore(scoreResult);
           }
         },
         onError: function (e) {
+          isSongPlaying = false;
           stopVoiceSampling();
           tx({ t: 'embed_error', code: e.data });
         }
@@ -458,30 +488,50 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       if (e.candidate) tx({ t: 'sig', to: id, data: { ice: e.candidate } });
     };
 
+    pc.oniceconnectionstatechange = function () {
+      var st = pc.iceConnectionState;
+      if ((st === 'connected' || st === 'completed') && audioAcked[id] !== 'webrtc') {
+        audioAcked[id] = 'webrtc';
+        tx({ t: 'rtc_ok', to: id, mode: 'webrtc' });
+      }
+    };
+
     pc.ontrack = function (e) {
+      var stream = (e.streams && e.streams[0]) ? e.streams[0] : (typeof MediaStream === 'function' ? new MediaStream([e.track]) : null);
+      if (!stream) return;
+
+      var graph = ensureSingerGraph(id);
       var a = audios[id] || document.createElement('audio');
       a.autoplay = true;
       a.setAttribute('playsinline', '');
-      a.srcObject = e.streams[0];
-      a.volume = voz[id] != null ? voz[id] : 1;
-      audios[id] = a;
-      document.body.appendChild(a);
+      a.srcObject = stream;
 
-      // Conecta ao analisador Web Audio
-      try {
-        var ctx = getAudioContext();
-        if (ctx) {
-          var srcNode = ctx.createMediaStreamSource(e.streams[0]);
-          var anNode = ctx.createAnalyser();
-          anNode.fftSize = 512;
-          srcNode.connect(anNode);
-          analysers[id] = anNode;
+      if (graph && audioCtx) {
+        // Elemento muted puxa pacotes RTP no Chromium (#933677) sem bloquear autoplay;
+        // saída sonora real vai pelo AudioContext desbloqueado (GainNode -> Compressor -> destination).
+        a.muted = true;
+        try {
+          if (sources[id]) sources[id].disconnect();
+          var srcNode = audioCtx.createMediaStreamSource(stream);
+          srcNode.connect(graph.gain);
+          sources[id] = srcNode;
+        } catch (err) {
+          a.muted = false;
+          a.volume = Math.min(1, voz[id] != null ? voz[id] : 1);
         }
-      } catch (err) {}
+      } else {
+        a.muted = false;
+        a.volume = Math.min(1, voz[id] != null ? voz[id] : 1);
+      }
 
-      if (started) {
-        var p = a.play();
-        if (p && p.catch) p.catch(function () {});
+      audios[id] = a;
+      if (!a.parentNode) document.body.appendChild(a);
+      var p = a.play();
+      if (p && p.catch) p.catch(function () {});
+
+      if ((pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') && audioAcked[id] !== 'webrtc') {
+        audioAcked[id] = 'webrtc';
+        tx({ t: 'rtc_ok', to: id, mode: 'webrtc' });
       }
     };
 
@@ -499,10 +549,24 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       }
       delete audios[id];
     }
+    if (sources[id]) {
+      try { sources[id].disconnect(); } catch (e) {}
+      delete sources[id];
+    }
+    if (gains[id]) {
+      try { gains[id].disconnect(); } catch (e) {}
+      delete gains[id];
+    }
+    if (compressors[id]) {
+      try { compressors[id].disconnect(); } catch (e) {}
+      delete compressors[id];
+    }
     if (analysers[id]) {
       try { analysers[id].disconnect(); } catch (e) {}
       delete analysers[id];
     }
+    delete wsPlayNext[id];
+    delete audioAcked[id];
     delete pendingIce[id];
   }
 
@@ -548,11 +612,50 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     vol: function (m) {
       if (m.k === 'voz') {
         voz[m.id] = m.v;
-        if (audios[m.id]) audios[m.id].volume = m.v;
+        if (gains[m.id]) {
+          gains[m.id].gain.value = m.v * VOICE_GAIN_BOOST;
+        } else if (audios[m.id]) {
+          audios[m.id].volume = Math.min(1, m.v);
+        }
       } else {
         musica = m.v * 100;
         if (player && player.setVolume) player.setVolume(musica);
       }
+    },
+    aud: function (m) {
+      var id = String(m.from);
+      var graph = ensureSingerGraph(id);
+      if (!graph || !audioCtx || !m.d) return;
+      try {
+        var bin = atob(m.d);
+        var len = Math.floor(bin.length / 2);
+        if (len <= 0) return;
+        var sr = m.sr || 16000;
+        var buf = audioCtx.createBuffer(1, len, sr);
+        var ch = buf.getChannelData(0);
+        for (var i = 0; i < len; i++) {
+          var lo = bin.charCodeAt(i * 2);
+          var hi = bin.charCodeAt(i * 2 + 1);
+          var s16 = (hi << 8) | lo;
+          if (s16 >= 32768) s16 -= 65536;
+          ch[i] = s16 / 32768;
+        }
+        var nowT = audioCtx.currentTime;
+        var startT = wsPlayNext[id] || 0;
+        if (startT < nowT || startT > nowT + 0.35) {
+          startT = nowT + 0.06;
+        }
+        var src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(graph.gain);
+        src.start(startT);
+        wsPlayNext[id] = startT + buf.duration;
+
+        if (audioAcked[id] !== 'ws') {
+          audioAcked[id] = 'ws';
+          tx({ t: 'rtc_ok', to: id, mode: 'ws' });
+        }
+      } catch (err) {}
     },
     alert: function (m) {
       showToast(m.msg);
@@ -641,14 +744,15 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
 
   $('start').onclick = function () {
     started = true;
-    getAudioContext();
-    for (var id in audios) {
-      var p = audios[id].play();
-      if (p && p.catch) p.catch(function () {});
-    }
+    unlockAudio();
     render();
     sync();
   };
+
+  $('audio-banner').onclick = unlockAudio;
+  document.addEventListener('click', unlockAudio);
+  document.addEventListener('keydown', unlockAudio);
+  document.addEventListener('touchstart', unlockAudio);
 
   // Renderização imediata (0ms) do QR code e sala (Zero-Delay)
   updateQrCodes(getSingUrl(room), room);
