@@ -107,9 +107,12 @@ describe('Servidor HTTP e Arquivos Estáticos', () => {
     assert.ok(text.includes('customWs'), 'Deve aceitar gateway WebSocket customizado via ?ws=');
     assert.ok(text.includes('stun.cloudflare.com'), 'Deve conter servidor STUN da Cloudflare para travessia NAT');
     assert.ok(text.includes('CLOUD_WS_URL'), 'Deve conter fallback para gateway da nuvem');
+    assert.ok(text.includes('startWsAudioFallback'), 'Deve conter fallback automático de áudio via WebSocket');
+    assert.ok(text.includes('id="mic-meter"'), 'Deve exibir medidor visual do microfone');
+    assert.ok(text.includes('autoGainControl: true'), 'Deve ativar ganho automático na captura do celular');
   });
 
-  test('Rota /tv responde 200 com HTML da TV, QR Code Zero-Delay, Multi-STUN e suporte a gateway ?ws=', async () => {
+  test('Rota /tv responde 200 com HTML da TV, QR Code Zero-Delay, Multi-STUN, WebAudio, fallback PCM e ES5 estrito', async () => {
     const res = await fetch(`${baseUrl}/tv`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/html/);
@@ -125,10 +128,22 @@ describe('Servidor HTTP e Arquivos Estáticos', () => {
     assert.ok(text.includes('customWs'), 'Deve aceitar parâmetro de gateway WebSocket ?ws=');
     assert.ok(text.includes('stun.cloudflare.com'), 'Deve conter servidor STUN da Cloudflare para travessia NAT');
     assert.ok(text.includes('CLOUD_WS_URL'), 'Deve conter fallback para gateway da nuvem');
+    assert.ok(text.includes('/vendor/scoring.js'), 'Deve carregar motor de pontuação vocal');
+    assert.ok(text.includes('ensureSingerGraph'), 'Deve rotear voz pelo grafo WebAudio até ctx.destination');
+    assert.ok(text.includes('rtc_ok'), 'Deve confirmar recepção de áudio para o celular');
+    const scriptMatch = text.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/body>/);
+    assert.ok(scriptMatch && scriptMatch[1], 'Deve conter script inline da TV');
+    assert.equal(/\basync\b|\bawait\b|=>/.test(scriptMatch[1]), false, 'Script da TV não pode usar async/await/arrow (SPEC.md)');
   });
 
   test('Rota /vendor/qrcode.js responde 200 com JavaScript', async () => {
     const res = await fetch(`${baseUrl}/vendor/qrcode.js`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/javascript/);
+  });
+
+  test('Rota /vendor/scoring.js responde 200 com JavaScript', async () => {
+    const res = await fetch(`${baseUrl}/vendor/scoring.js`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/javascript/);
   });
@@ -414,6 +429,40 @@ describe('Cenários de Aceitação do Karaokê Web', () => {
     assert.equal(snapMsg.queue[0].title, 'Música Salva');
 
     tvWs2.close();
+    phoneWs.close();
+  });
+
+  test('Cenário 10: Relay de áudio fallback (aud) celular -> TV e confirmação rtc_ok TV -> celular', async () => {
+    // Arrange
+    const tvWs = new WebSocket(wsUrl);
+    await new Promise(resolve => tvWs.on('open', resolve));
+    tvWs.send(JSON.stringify({ t: 'host', room: 'AUDI' }));
+    await waitForMessage(tvWs, m => m.t === 'room');
+
+    const phoneWs = new WebSocket(wsUrl);
+    await new Promise(resolve => phoneWs.on('open', resolve));
+    phoneWs.send(JSON.stringify({ t: 'join', room: 'AUDI', name: 'Cantor Fallback' }));
+    const joined = await waitForMessage(phoneWs, m => m.t === 'joined');
+    await waitForMessage(tvWs, m => m.t === 'phone');
+
+    // Act 1: Celular envia frame PCM base64 via fallback WebSocket
+    const samplePayload = Buffer.from([1, 2, 3, 4, 5, 6]).toString('base64');
+    phoneWs.send(JSON.stringify({ t: 'aud', d: samplePayload, sr: 16000 }));
+    const audOnTv = await waitForMessage(tvWs, m => m.t === 'aud');
+
+    // Assert 1
+    assert.equal(audOnTv.from, joined.id);
+    assert.equal(audOnTv.d, samplePayload);
+    assert.equal(audOnTv.sr, 16000);
+
+    // Act 2: TV confirma recepção de voz para o celular específico
+    tvWs.send(JSON.stringify({ t: 'rtc_ok', to: joined.id, mode: 'ws' }));
+    const rtcOkOnPhone = await waitForMessage(phoneWs, m => m.t === 'rtc_ok');
+
+    // Assert 2
+    assert.equal(rtcOkOnPhone.mode, 'ws');
+
+    tvWs.close();
     phoneWs.close();
   });
 });

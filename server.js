@@ -23,6 +23,7 @@ const FILES = {
   '/sing': ['public/sing.html', 'text/html; charset=utf-8'],
   '/tv': ['public/tv.html', 'text/html; charset=utf-8'],
   '/vendor/qrcode.js': ['public/vendor/qrcode.js', 'text/javascript'],
+  '/vendor/scoring.js': ['public/vendor/scoring.js', 'text/javascript'],
 };
 
 const TV_GRACE_PERIOD_MS = process.env.TV_GRACE_PERIOD ? Number(process.env.TV_GRACE_PERIOD) : 1000;
@@ -97,7 +98,7 @@ const snap = r => ({
   t: 'state',
   now: r.now,
   queue: r.queue,
-  musicaVol: r.musicaVol != null ? r.musicaVol : 1,
+  musicaVol: r.musicaVol != null ? r.musicaVol : 0.7,
   singers: Array.from(r.phones.values()).map(p => ({ id: p.singerId, name: p.name })),
   lastScore: r.lastScore || null
 });
@@ -178,7 +179,7 @@ wss.on('connection', ws => {
           phones: new Map(),
           queue: [],
           now: null,
-          musicaVol: 1,
+          musicaVol: 0.7,
           tvDisconnectTimer: null
         };
         tv = true;
@@ -209,6 +210,9 @@ wss.on('connection', ws => {
       if (m.t === 'sig') {
         const target = room.phones.get(String(m.to));
         if (target) send(target, { t: 'sig', data: m.data });
+      } else if (m.t === 'rtc_ok') {
+        const target = room.phones.get(String(m.to));
+        if (target) send(target, { t: 'rtc_ok', mode: m.mode === 'ws' ? 'ws' : 'webrtc' });
       } else if (m.t === 'ended') {
         advance(room);
       } else if (m.t === 'score') {
@@ -241,9 +245,13 @@ wss.on('connection', ws => {
     // Ações dos celulares (cantores)
     if (m.t === 'sig') {
       send(room.tv, { t: 'sig', from: id, data: m.data });
+    } else if (m.t === 'aud' && typeof m.d === 'string' && m.d.length > 0 && m.d.length <= 12288) {
+      const sr = Math.min(48000, Math.max(8000, Math.round(Number(m.sr) || 16000)));
+      send(room.tv, { t: 'aud', from: id, d: m.d, sr });
     } else if (m.t === 'vol') {
       if (m.k === 'voz') {
-        send(room.tv, { t: 'vol', id, k: 'voz', v: clamp(m.v) });
+        const v = Math.min(1.5, Math.max(0, Number(m.v) || 0));
+        send(room.tv, { t: 'vol', id, k: 'voz', v });
       } else if (m.k === 'musica') {
         room.musicaVol = clamp(m.v);
         send(room.tv, { t: 'vol', id, k: 'musica', v: room.musicaVol });

@@ -13,6 +13,8 @@ label{display:block;margin-top:14px;font-size:14px}
 #toast{display:none;background:#ffb703;color:#1a1033;padding:10px 14px;border-radius:8px;font-weight:600;font-size:14px;margin-bottom:12px;text-align:center}
 #singers{font-size:13px;color:#80ed99;margin-top:4px}
 #rtc-status{font-size:12px;color:#a090c0;margin-top:4px}
+#mic-meter{height:6px;width:100%;background:#2a1b4d;border-radius:4px;overflow:hidden;margin-top:6px}
+#mic-bar{height:100%;width:0%;background:linear-gradient(90deg,#80ed99,#ffb703);transition:width 80ms linear}
 
 /* Card de Pontuação no Celular */
 #score-card{display:none;background:linear-gradient(135deg, #2a1b4d 0%, #3e1f6e 100%);border:2px solid #ffb703;border-radius:14px;padding:16px;margin:12px 0;text-align:center;box-shadow:0 6px 20px rgba(255,183,3,.2)}
@@ -41,10 +43,11 @@ label{display:block;margin-top:14px;font-size:14px}
 
   <h3 id="now"></h3>
   <div id="singers"></div>
-  <div id="rtc-status">Conectando áudio à TV...</div>
+  <div id="rtc-status">○ Conectando áudio à TV...</div>
+  <div id="mic-meter"><div id="mic-bar"></div></div>
   <div class="row" style="margin-top:12px"><button id="mute">Mic ligado</button><button id="skip">Pular</button></div>
-  <label>Volume da voz na TV<input id="voz" type="range" min="0" max="100" value="100"></label>
-  <label>Volume da música<input id="musica" type="range" min="0" max="100" value="100"></label>
+  <label>Volume da voz na TV<input id="voz" type="range" min="0" max="150" value="100"></label>
+  <label>Volume da música<input id="musica" type="range" min="0" max="100" value="70"></label>
   <label>Adicionar música (link do YouTube)</label>
   <div class="row"><input id="link" placeholder="https://youtu.be/..."><button id="add">Adicionar</button></div>
   <ol id="q"></ol>
@@ -55,6 +58,152 @@ let ws, pc, stream, track, chain = Promise.resolve();
 let pendingIce = [];
 let wakeLock = null;
 let toastTimeout = null;
+let audioMode = 'none';
+let fallbackTimer = null;
+let wsFallbackActive = false;
+let micCtx = null;
+let micSource = null;
+let micAnalyser = null;
+let micProcessor = null;
+let micZeroGain = null;
+let meterRaf = null;
+let gateHoldFrames = 0;
+
+function updateRtcStatus() {
+  if (!track || !track.enabled) {
+    $('rtc-status').textContent = '○ Microfone silenciado';
+    return;
+  }
+  if (audioMode === 'webrtc') {
+    $('rtc-status').textContent = '● Voz saindo na TV (WebRTC)';
+  } else if (audioMode === 'ws') {
+    $('rtc-status').textContent = '● Voz saindo na TV (Modo Compatível)';
+  } else {
+    $('rtc-status').textContent = '○ Conectando áudio à TV...';
+  }
+}
+
+async function acquireMic() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('o microfone requer HTTPS ou localhost no navegador do celular');
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+    });
+  } catch (e) {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
+  track = stream.getAudioTracks()[0];
+  if (track) {
+    track.onended = () => {
+      if (!$('app').hidden) {
+        $('rtc-status').textContent = '⚠ Microfone interrompido pelo sistema. Retomando...';
+      }
+    };
+  }
+  setupLocalAudioGraph();
+}
+
+function setupLocalAudioGraph() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx || !stream) return;
+  if (!micCtx) micCtx = new Ctx();
+  if (micCtx.state === 'suspended') micCtx.resume().catch(() => {});
+
+  if (micSource) {
+    try { micSource.disconnect(); } catch (e) {}
+  }
+  micSource = micCtx.createMediaStreamSource(stream);
+  if (!micAnalyser) {
+    micAnalyser = micCtx.createAnalyser();
+    micAnalyser.fftSize = 256;
+  }
+  micSource.connect(micAnalyser);
+
+  if (micProcessor) {
+    micSource.connect(micProcessor);
+  }
+
+  if (!meterRaf) {
+    const data = new Uint8Array(micAnalyser.frequencyBinCount);
+    const tick = () => {
+      meterRaf = requestAnimationFrame(tick);
+      if (!micAnalyser || !track || !track.enabled) {
+        $('mic-bar').style.width = '0%';
+        return;
+      }
+      micAnalyser.getByteTimeDomainData(data);
+      let peak = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = Math.abs(data[i] - 128) / 128;
+        if (v > peak) peak = v;
+      }
+      $('mic-bar').style.width = Math.min(100, Math.round(peak * 180)) + '%';
+    };
+    tick();
+  }
+}
+
+function encodePcm16Base64(floatSamples, inputRate, targetRate) {
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
+  const bytes = new Uint8Array(outLen * 2);
+  let sumSq = 0;
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(floatSamples.length - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, floatSamples[idx]));
+    sumSq += s * s;
+    const v = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    bytes[i * 2] = v & 0xff;
+    bytes[i * 2 + 1] = (v >> 8) & 0xff;
+  }
+  const rms = Math.sqrt(sumSq / outLen);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return { b64: btoa(bin), rms };
+}
+
+function startWsAudioFallback() {
+  if (wsFallbackActive || audioMode === 'webrtc') return;
+  wsFallbackActive = true;
+  setupLocalAudioGraph();
+  if (!micCtx || !micSource) return;
+
+  if (!micProcessor && typeof micCtx.createScriptProcessor === 'function') {
+    micProcessor = micCtx.createScriptProcessor(2048, 1, 1);
+    micZeroGain = micCtx.createGain();
+    micZeroGain.gain.value = 0;
+    micProcessor.onaudioprocess = e => {
+      if (!wsFallbackActive || !track || !track.enabled || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > 32768) return;
+      const input = e.inputBuffer.getChannelData(0);
+      const { b64, rms } = encodePcm16Base64(input, micCtx.sampleRate || 48000, 16000);
+      if (rms > 0.003) {
+        gateHoldFrames = 12;
+      } else if (gateHoldFrames > 0) {
+        gateHoldFrames--;
+      } else {
+        return;
+      }
+      tx({ t: 'aud', d: b64, sr: 16000 });
+    };
+    micSource.connect(micProcessor);
+    micProcessor.connect(micZeroGain);
+    micZeroGain.connect(micCtx.destination);
+  }
+  updateRtcStatus();
+}
+
+function stopWsAudioFallback() {
+  wsFallbackActive = false;
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+}
 
 const tx = m => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
@@ -82,9 +231,25 @@ async function acquireWakeLock() {
   }
 }
 
-document.addEventListener('visibilitychange', () => {
+document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'visible' && !$('app').hidden) {
     acquireWakeLock();
+    if (micCtx && micCtx.state === 'suspended') {
+      micCtx.resume().catch(() => {});
+    }
+    if (!track || track.readyState === 'ended') {
+      try {
+        await acquireMic();
+        if (pc) {
+          const sender = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
+          if (sender) await sender.replaceTrack(track);
+        }
+        updateRtcStatus();
+      } catch (e) {}
+    }
+    if (!ws || ws.readyState > 1) {
+      connectSocket();
+    }
   }
 });
 
@@ -140,17 +305,11 @@ function connectSocket() {
 $('go').onclick = async () => {
   $('err').textContent = '';
   try {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('o microfone requer HTTPS ou localhost no navegador do celular');
-    }
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false, channelCount: 1 }
-    });
+    await acquireMic();
   } catch (e) {
     return ($('err').textContent = 'Microfone indisponível: ' + e.message);
   }
 
-  track = stream.getAudioTracks()[0];
   localStorage.setItem('nome', $('name').value);
 
   connectSocket();
@@ -170,6 +329,17 @@ async function onMsg(m) {
     $('join').hidden = true;
     $('app').hidden = false;
     pendingIce = [];
+    audioMode = 'none';
+    stopWsAudioFallback();
+    if (pc) {
+      try { pc.close(); } catch (e) {}
+    }
+
+    if (!track || track.readyState === 'ended') {
+      try { await acquireMic(); } catch (e) {}
+    }
+
+    updateRtcStatus();
 
     pc = new RTCPeerConnection({
       iceServers: [
@@ -181,17 +351,40 @@ async function onMsg(m) {
     });
     pc.onicecandidate = e => e.candidate && tx({ t: 'sig', data: { ice: e.candidate } });
 
-    pc.onconnectionstatechange = () => {
-      const st = pc.connectionState;
-      if (st === 'connected') $('rtc-status').textContent = '● Áudio transmitindo para a TV';
-      else if (st === 'connecting') $('rtc-status').textContent = '○ Conectando áudio à TV...';
-      else if (st === 'failed' || st === 'disconnected') $('rtc-status').textContent = '⚠ Falha na conexão de áudio com a TV';
+    const onPeerState = () => {
+      const st = pc.connectionState || pc.iceConnectionState;
+      if (st === 'failed' || st === 'disconnected') {
+        if (audioMode !== 'ws') startWsAudioFallback();
+      } else if (st === 'connected' || st === 'completed') {
+        audioMode = 'webrtc';
+        stopWsAudioFallback();
+        updateRtcStatus();
+      }
     };
+    pc.onconnectionstatechange = onPeerState;
+    pc.oniceconnectionstatechange = onPeerState;
 
-    pc.addTrack(track, stream);
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    tx({ t: 'sig', data: { sdp: pc.localDescription } });
+    if (track && stream) {
+      pc.addTrack(track, stream);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      tx({ t: 'sig', data: { sdp: pc.localDescription } });
+    }
+
+    // Watchdog: se WebRTC P2P não fechar em 4s (CGNAT/4G/mDNS/Smart TV), ativa fallback automático via WebSocket
+    fallbackTimer = setTimeout(() => {
+      if (audioMode !== 'webrtc') {
+        startWsAudioFallback();
+      }
+    }, 4000);
+  } else if (m.t === 'rtc_ok') {
+    if (m.mode === 'webrtc') {
+      audioMode = 'webrtc';
+      stopWsAudioFallback();
+    } else if (m.mode === 'ws' && audioMode !== 'webrtc') {
+      audioMode = 'ws';
+    }
+    updateRtcStatus();
   } else if (m.t === 'sig') {
     if (m.data.sdp) {
       await pc.setRemoteDescription(new RTCSessionDescription(m.data.sdp));
@@ -239,9 +432,10 @@ async function onMsg(m) {
 }
 
 $('mute').onclick = () => {
+  if (!track) return;
   track.enabled = !track.enabled;
   $('mute').textContent = track.enabled ? 'Mic ligado' : 'Mic mudo';
-  $('rtc-status').textContent = track.enabled ? '● Áudio transmitindo para a TV' : '○ Microfone silenciado';
+  updateRtcStatus();
 };
 
 $('skip').onclick = () => tx({ t: 'skip' });
