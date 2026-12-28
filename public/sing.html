@@ -15,6 +15,7 @@ label{display:block;margin-top:14px;font-size:14px}
 #rtc-status{font-size:12px;color:#a090c0;margin-top:4px}
 #mic-meter{height:6px;width:100%;background:#2a1b4d;border-radius:4px;overflow:hidden;margin-top:6px}
 #mic-bar{height:100%;width:0%;background:linear-gradient(90deg,#80ed99,#ffb703);transition:width 80ms linear}
+select{font:inherit;width:100%;box-sizing:border-box;padding:10px 12px;margin:6px 0;border-radius:10px;border:1px solid #4a3a73;background:#2a1b4d;color:inherit}
 
 /* Card de Pontuação no Celular */
 #score-card{display:none;background:linear-gradient(135deg, #2a1b4d 0%, #3e1f6e 100%);border:2px solid #ffb703;border-radius:14px;padding:16px;margin:12px 0;text-align:center;box-shadow:0 6px 20px rgba(255,183,3,.2)}
@@ -46,28 +47,45 @@ label{display:block;margin-top:14px;font-size:14px}
   <div id="rtc-status">○ Conectando áudio à TV...</div>
   <div id="mic-meter"><div id="mic-bar"></div></div>
   <div class="row" style="margin-top:12px"><button id="mute">Mic ligado</button><button id="skip">Pular</button></div>
-  <label>Volume da voz na TV<input id="voz" type="range" min="0" max="150" value="100"></label>
+  <label>Volume da voz na TV<input id="voz" type="range" min="0" max="120" value="80"></label>
   <label>Volume da música<input id="musica" type="range" min="0" max="100" value="70"></label>
+  <label for="gate-preset">Anti-microfonia
+    <select id="gate-preset">
+      <option value="suave">Suave</option>
+      <option value="padrao" selected>Padrão (Recomendado)</option>
+      <option value="forte">Forte (Ambiente alto)</option>
+    </select>
+  </label>
   <label>Adicionar música (link do YouTube)</label>
   <div class="row"><input id="link" placeholder="https://youtu.be/..."><button id="add">Adicionar</button></div>
   <ol id="q"></ol>
 </div>
+<script src="/vendor/audio-dsp.js"></script>
 <script>
 const $ = i => document.getElementById(i);
-let ws, pc, stream, track, chain = Promise.resolve();
+const dsp = window.VideokeAudioDsp;
+let ws, pc, stream, track, processedStream = null, processedTrack = null, chain = Promise.resolve();
 let pendingIce = [];
 let wakeLock = null;
 let toastTimeout = null;
 let audioMode = 'none';
 let fallbackTimer = null;
+let disconnectTimer = null;
+let pingInterval = null;
+let lastRttMs = null;
 let wsFallbackActive = false;
 let micCtx = null;
 let micSource = null;
+let micHpFilter = null;
+let micLpFilter = null;
+let micGateGain = null;
+let micDest = null;
 let micAnalyser = null;
 let micProcessor = null;
 let micZeroGain = null;
 let meterRaf = null;
-let gateHoldFrames = 0;
+let lastGateTs = 0;
+let gateState = dsp ? dsp.createNoiseGate('padrao') : { openThreshold: 0.018, closeThreshold: 0.009, holdMs: 130, open: false, holdRemainingMs: 0 };
 
 function updateRtcStatus() {
   if (!track || !track.enabled) {
@@ -75,12 +93,36 @@ function updateRtcStatus() {
     return;
   }
   if (audioMode === 'webrtc') {
-    $('rtc-status').textContent = '● Voz saindo na TV (WebRTC)';
+    $('rtc-status').textContent = '● Voz saindo na TV (WebRTC direto)';
   } else if (audioMode === 'ws') {
-    $('rtc-status').textContent = '● Voz saindo na TV (Modo Compatível)';
+    const rttSuffix = lastRttMs != null ? ` • RTT ${lastRttMs} ms` : '';
+    $('rtc-status').textContent = `● Voz saindo na TV (Modo Compatível${rttSuffix})`;
   } else {
     $('rtc-status').textContent = '○ Conectando áudio à TV...';
   }
+}
+
+function getOutboundStream() {
+  return (processedStream && processedTrack) ? { outStream: processedStream, outTrack: processedTrack } : { outStream: stream, outTrack: track };
+}
+
+function startPingLoop() {
+  stopPingLoop();
+  const sendPing = () => {
+    if (audioMode === 'ws' && ws && ws.readyState === WebSocket.OPEN) {
+      tx({ t: 'ping', ts: Date.now() });
+    }
+  };
+  sendPing();
+  pingInterval = setInterval(sendPing, 5000);
+}
+
+function stopPingLoop() {
+  if (pingInterval) {
+    clearInterval(pingInterval);
+    pingInterval = null;
+  }
+  lastRttMs = null;
 }
 
 async function acquireMic() {
@@ -89,7 +131,13 @@ async function acquireMic() {
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: true,
+        autoGainControl: false,
+        channelCount: 1,
+        latency: 0.01
+      }
     });
   } catch (e) {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -108,7 +156,13 @@ async function acquireMic() {
 function setupLocalAudioGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx || !stream) return;
-  if (!micCtx) micCtx = new Ctx();
+  if (!micCtx) {
+    try {
+      micCtx = new Ctx({ latencyHint: 'interactive' });
+    } catch (e) {
+      micCtx = new Ctx();
+    }
+  }
   if (micCtx.state === 'suspended') micCtx.resume().catch(() => {});
 
   if (micSource) {
@@ -119,51 +173,81 @@ function setupLocalAudioGraph() {
     micAnalyser = micCtx.createAnalyser();
     micAnalyser.fftSize = 256;
   }
-  micSource.connect(micAnalyser);
 
+  if (!micHpFilter && typeof micCtx.createBiquadFilter === 'function') {
+    micHpFilter = micCtx.createBiquadFilter();
+    micHpFilter.type = 'highpass';
+    micHpFilter.frequency.value = 130;
+    micHpFilter.Q.value = 0.7;
+
+    micLpFilter = micCtx.createBiquadFilter();
+    micLpFilter.type = 'lowpass';
+    micLpFilter.frequency.value = 3400;
+    micLpFilter.Q.value = 0.7;
+
+    micGateGain = micCtx.createGain();
+    micGateGain.gain.value = 0;
+
+    micHpFilter.connect(micLpFilter);
+    micLpFilter.connect(micGateGain);
+
+    if (typeof micCtx.createMediaStreamDestination === 'function') {
+      micDest = micCtx.createMediaStreamDestination();
+      micGateGain.connect(micDest);
+      processedStream = micDest.stream;
+      processedTrack = processedStream.getAudioTracks()[0] || null;
+    }
+  }
+
+  micSource.connect(micAnalyser);
+  if (micHpFilter) {
+    micSource.connect(micHpFilter);
+  }
   if (micProcessor) {
-    micSource.connect(micProcessor);
+    try { micProcessor.disconnect(); } catch (e) {}
+    (micLpFilter || micSource).connect(micProcessor);
+    if (micZeroGain) micProcessor.connect(micZeroGain);
   }
 
   if (!meterRaf) {
     const data = new Uint8Array(micAnalyser.frequencyBinCount);
-    const tick = () => {
+    const tick = ts => {
       meterRaf = requestAnimationFrame(tick);
+      const frameMs = lastGateTs ? Math.min(80, Math.max(8, ts - lastGateTs)) : 16;
+      lastGateTs = ts;
+
       if (!micAnalyser || !track || !track.enabled) {
         $('mic-bar').style.width = '0%';
+        if (micGateGain && micCtx) {
+          micGateGain.gain.setTargetAtTime(0, micCtx.currentTime, 0.01);
+        }
+        gateState.open = false;
+        gateState.holdRemainingMs = 0;
         return;
       }
+
       micAnalyser.getByteTimeDomainData(data);
       let peak = 0;
+      let sumSq = 0;
       for (let i = 0; i < data.length; i++) {
-        const v = Math.abs(data[i] - 128) / 128;
-        if (v > peak) peak = v;
+        const s = (data[i] - 128) / 128;
+        const a = Math.abs(s);
+        if (a > peak) peak = a;
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / data.length);
+      if (dsp) {
+        dsp.stepNoiseGate(gateState, rms, frameMs);
+      }
+      if (micGateGain && micCtx) {
+        const target = gateState.open ? 1 : 0;
+        const tau = gateState.open ? 0.004 : 0.025;
+        micGateGain.gain.setTargetAtTime(target, micCtx.currentTime, tau);
       }
       $('mic-bar').style.width = Math.min(100, Math.round(peak * 180)) + '%';
     };
-    tick();
+    meterRaf = requestAnimationFrame(tick);
   }
-}
-
-function encodePcm16Base64(floatSamples, inputRate, targetRate) {
-  const ratio = inputRate / targetRate;
-  const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
-  const bytes = new Uint8Array(outLen * 2);
-  let sumSq = 0;
-  for (let i = 0; i < outLen; i++) {
-    const idx = Math.min(floatSamples.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, floatSamples[idx]));
-    sumSq += s * s;
-    const v = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
-    bytes[i * 2] = v & 0xff;
-    bytes[i * 2 + 1] = (v >> 8) & 0xff;
-  }
-  const rms = Math.sqrt(sumSq / outLen);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
-  }
-  return { b64: btoa(bin), rms };
 }
 
 function startWsAudioFallback() {
@@ -173,27 +257,25 @@ function startWsAudioFallback() {
   if (!micCtx || !micSource) return;
 
   if (!micProcessor && typeof micCtx.createScriptProcessor === 'function') {
-    micProcessor = micCtx.createScriptProcessor(2048, 1, 1);
+    micProcessor = micCtx.createScriptProcessor(1024, 1, 1);
     micZeroGain = micCtx.createGain();
     micZeroGain.gain.value = 0;
     micProcessor.onaudioprocess = e => {
       if (!wsFallbackActive || !track || !track.enabled || !ws || ws.readyState !== WebSocket.OPEN) return;
-      if (ws.bufferedAmount > 32768) return;
+      if (ws.bufferedAmount > 16384) return;
       const input = e.inputBuffer.getChannelData(0);
-      const { b64, rms } = encodePcm16Base64(input, micCtx.sampleRate || 48000, 16000);
-      if (rms > 0.003) {
-        gateHoldFrames = 12;
-      } else if (gateHoldFrames > 0) {
-        gateHoldFrames--;
-      } else {
-        return;
-      }
-      tx({ t: 'aud', d: b64, sr: 16000 });
+      if (!dsp) return;
+      const packed = dsp.downsampleToPcm16(input, micCtx.sampleRate || 48000, 16000);
+      const frameMs = (input.length / (micCtx.sampleRate || 48000)) * 1000;
+      const g = dsp.stepNoiseGate(gateState, packed.rms, frameMs);
+      if (!g.open) return;
+      tx({ t: 'aud', d: packed.b64, sr: 16000 });
     };
-    micSource.connect(micProcessor);
+    (micLpFilter || micSource).connect(micProcessor);
     micProcessor.connect(micZeroGain);
     micZeroGain.connect(micCtx.destination);
   }
+  startPingLoop();
   updateRtcStatus();
 }
 
@@ -203,6 +285,11 @@ function stopWsAudioFallback() {
     clearTimeout(fallbackTimer);
     fallbackTimer = null;
   }
+  if (disconnectTimer) {
+    clearTimeout(disconnectTimer);
+    disconnectTimer = null;
+  }
+  stopPingLoop();
 }
 
 const tx = m => {
@@ -242,7 +329,8 @@ document.addEventListener('visibilitychange', async () => {
         await acquireMic();
         if (pc) {
           const sender = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
-          if (sender) await sender.replaceTrack(track);
+          const outbound = getOutboundStream();
+          if (sender && outbound.outTrack) await sender.replaceTrack(outbound.outTrack);
         }
         updateRtcStatus();
       } catch (e) {}
@@ -342,10 +430,9 @@ async function onMsg(m) {
     updateRtcStatus();
 
     pc = new RTCPeerConnection({
+      bundlePolicy: 'max-bundle',
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun.cloudflare.com:3478' }
       ]
     });
@@ -353,8 +440,22 @@ async function onMsg(m) {
 
     const onPeerState = () => {
       const st = pc.connectionState || pc.iceConnectionState;
-      if (st === 'failed' || st === 'disconnected') {
+      if (st === 'failed') {
+        if (disconnectTimer) {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
         if (audioMode !== 'ws') startWsAudioFallback();
+      } else if (st === 'disconnected') {
+        if (!disconnectTimer && audioMode !== 'ws') {
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
+            const cur = pc && (pc.connectionState || pc.iceConnectionState);
+            if (cur === 'disconnected' || cur === 'failed') {
+              startWsAudioFallback();
+            }
+          }, 1500);
+        }
       } else if (st === 'connected' || st === 'completed') {
         audioMode = 'webrtc';
         stopWsAudioFallback();
@@ -364,11 +465,16 @@ async function onMsg(m) {
     pc.onconnectionstatechange = onPeerState;
     pc.oniceconnectionstatechange = onPeerState;
 
-    if (track && stream) {
-      pc.addTrack(track, stream);
+    const outbound = getOutboundStream();
+    if (outbound.outTrack && outbound.outStream) {
+      pc.addTrack(outbound.outTrack, outbound.outStream);
       const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+      const tunedOffer = dsp && offer && offer.sdp
+        ? { type: offer.type, sdp: dsp.optimizeOpusSdp(offer.sdp) }
+        : offer;
+      await pc.setLocalDescription(tunedOffer);
       tx({ t: 'sig', data: { sdp: pc.localDescription } });
+      tx({ t: 'vol', k: 'voz', v: $('voz').value / 100 });
     }
 
     // Watchdog: se WebRTC P2P não fechar em 4s (CGNAT/4G/mDNS/Smart TV), ativa fallback automático via WebSocket
@@ -377,12 +483,18 @@ async function onMsg(m) {
         startWsAudioFallback();
       }
     }, 4000);
+  } else if (m.t === 'pong') {
+    if (m.ts > 0) {
+      lastRttMs = Math.max(1, Date.now() - m.ts);
+      updateRtcStatus();
+    }
   } else if (m.t === 'rtc_ok') {
     if (m.mode === 'webrtc') {
       audioMode = 'webrtc';
       stopWsAudioFallback();
     } else if (m.mode === 'ws' && audioMode !== 'webrtc') {
       audioMode = 'ws';
+      startPingLoop();
     }
     updateRtcStatus();
   } else if (m.t === 'sig') {
@@ -430,6 +542,10 @@ async function onMsg(m) {
     location.reload();
   }
 }
+
+$('gate-preset').onchange = e => {
+  if (dsp) gateState = dsp.createNoiseGate(e.target.value);
+};
 
 $('mute').onclick = () => {
   if (!track) return;

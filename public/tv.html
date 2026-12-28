@@ -76,20 +76,20 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
 <div id="bar"><span id="mic-live"></span><span id="bar-text"></span></div>
 <script src="/vendor/qrcode.js"></script>
 <script src="/vendor/scoring.js"></script>
+<script src="/vendor/audio-dsp.js"></script>
 <script>
 (function () {
   var $ = function (i) { return document.getElementById(i); };
+  var dsp = window.VideokeAudioDsp;
   var ws, room = '----', started = false, ready = false, player, curN = null, now = null, queue = [];
-  var peers = {}, audios = {}, sources = {}, gains = {}, compressors = {}, analysers = {}, voz = {}, musica = 70;
-  var wsPlayNext = {}, audioAcked = {}, hasRTC = !!(window.RTCPeerConnection || window.webkitRTCPeerConnection);
-  var VOICE_GAIN_BOOST = 1.6;
+  var peers = {}, audios = {}, sources = {}, inputNodes = {}, filters = {}, gains = {}, shapers = {}, analysers = {}, voz = {}, musica = 70;
+  var wsPlayNext = {}, audioAcked = {}, activeTransport = {}, hasRTC = !!(window.RTCPeerConnection || window.webkitRTCPeerConnection);
   var isSongPlaying = false;
   var voiceActiveNow = false;
   var ICE = {
+    bundlePolicy: 'max-bundle',
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' }
     ]
   };
@@ -193,7 +193,11 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     if (!audioCtx) {
       var Ctx = window.AudioContext || window.webkitAudioContext;
       if (Ctx) {
-        audioCtx = new Ctx();
+        try {
+          audioCtx = new Ctx({ latencyHint: 'interactive' });
+        } catch (e) {
+          audioCtx = new Ctx();
+        }
         audioCtx.onstatechange = updateAudioBanner;
       }
     }
@@ -220,29 +224,64 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
   function ensureSingerGraph(id) {
     var ctx = getAudioContext();
     if (!ctx) return null;
-    if (gains[id] && analysers[id]) {
-      return { gain: gains[id], analyser: analysers[id] };
+    if (inputNodes[id] && gains[id] && analysers[id]) {
+      return { input: inputNodes[id], gain: gains[id], analyser: analysers[id] };
     }
-    var g = ctx.createGain();
-    g.gain.value = (voz[id] != null ? voz[id] : 1) * VOICE_GAIN_BOOST;
+    var input = ctx.createGain();
+    input.gain.value = 1;
+
+    var chainTail = input;
+    var nodeList = [];
+    if (typeof ctx.createBiquadFilter === 'function') {
+      var hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 120;
+      hp.Q.value = 0.7;
+
+      var lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 3400;
+      lp.Q.value = 0.7;
+
+      var notch = ctx.createBiquadFilter();
+      notch.type = 'peaking';
+      notch.frequency.value = 2800;
+      notch.Q.value = 1.4;
+      notch.gain.value = -3;
+
+      chainTail.connect(hp);
+      hp.connect(lp);
+      lp.connect(notch);
+      chainTail = notch;
+      nodeList.push(hp, lp, notch);
+    }
+
     var an = ctx.createAnalyser();
     an.fftSize = 512;
     an.smoothingTimeConstant = 0.5;
+    // Analyser pré-volume: baixar a voz na TV não reduz a pontuação do Videokê
+    chainTail.connect(an);
 
-    if (typeof ctx.createDynamicsCompressor === 'function') {
-      var comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
-      comp.ratio.value = 6;
-      g.connect(comp);
-      comp.connect(an);
-      compressors[id] = comp;
+    var g = ctx.createGain();
+    g.gain.value = voz[id] != null ? voz[id] : 0.8;
+    chainTail.connect(g);
+
+    if (typeof ctx.createWaveShaper === 'function' && dsp) {
+      var shaper = ctx.createWaveShaper();
+      shaper.curve = dsp.createSoftClipCurve(257);
+      shaper.oversample = 'none';
+      g.connect(shaper);
+      shaper.connect(ctx.destination);
+      shapers[id] = shaper;
     } else {
-      g.connect(an);
+      g.connect(ctx.destination);
     }
-    an.connect(ctx.destination);
+
+    inputNodes[id] = input;
+    filters[id] = nodeList;
     gains[id] = g;
     analysers[id] = an;
-    return { gain: g, analyser: an };
+    return { input: input, gain: g, analyser: an };
   }
 
   function playFanfare() {
@@ -406,9 +445,22 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       $('singers').textContent = '';
     }
 
+    var modeCounts = { webrtc: 0, ws: 0 };
+    for (var tid in activeTransport) {
+      if (activeTransport[tid] === 'webrtc') modeCounts.webrtc++;
+      else if (activeTransport[tid] === 'ws') modeCounts.ws++;
+    }
+    var transportLabel = '';
+    if (modeCounts.ws > 0) {
+      transportLabel = '  •  Áudio: Relay WS (nuvem, maior atraso)';
+    } else if (modeCounts.webrtc > 0) {
+      transportLabel = '  •  Áudio: WebRTC';
+    }
+
     $('bar-text').textContent = (now ? '♪ ' + now.title + ' (' + now.by + ')' : 'Nenhuma música tocando') +
       (queue.length ? '  •  Próximas: ' + queue.map(function (q) { return q.title; }).join(' / ') : '') +
-      '  •  Sala ' + room + (singersList.length ? ' (' + singersList.length + ' cantores)' : '');
+      '  •  Sala ' + room + (singersList.length ? ' (' + singersList.length + ' cantores)' : '') +
+      transportLabel;
   }
 
   function sync() {
@@ -491,14 +543,26 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     pc.oniceconnectionstatechange = function () {
       var st = pc.iceConnectionState;
       if ((st === 'connected' || st === 'completed') && audioAcked[id] !== 'webrtc') {
+        activeTransport[id] = 'webrtc';
         audioAcked[id] = 'webrtc';
+        delete wsPlayNext[id];
         tx({ t: 'rtc_ok', to: id, mode: 'webrtc' });
+        render();
       }
     };
 
     pc.ontrack = function (e) {
+      if (e.receiver) {
+        try {
+          if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+          if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+        } catch (hintErr) {}
+      }
       var stream = (e.streams && e.streams[0]) ? e.streams[0] : (typeof MediaStream === 'function' ? new MediaStream([e.track]) : null);
       if (!stream) return;
+
+      activeTransport[id] = 'webrtc';
+      delete wsPlayNext[id];
 
       var graph = ensureSingerGraph(id);
       var a = audios[id] || document.createElement('audio');
@@ -508,20 +572,20 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
 
       if (graph && audioCtx) {
         // Elemento muted puxa pacotes RTP no Chromium (#933677) sem bloquear autoplay;
-        // saída sonora real vai pelo AudioContext desbloqueado (GainNode -> Compressor -> destination).
+        // saída sonora real vai pelo AudioContext desbloqueado (passa-banda -> Gain -> WaveShaper).
         a.muted = true;
         try {
           if (sources[id]) sources[id].disconnect();
           var srcNode = audioCtx.createMediaStreamSource(stream);
-          srcNode.connect(graph.gain);
+          srcNode.connect(graph.input);
           sources[id] = srcNode;
         } catch (err) {
           a.muted = false;
-          a.volume = Math.min(1, voz[id] != null ? voz[id] : 1);
+          a.volume = Math.min(1, voz[id] != null ? voz[id] : 0.8);
         }
       } else {
         a.muted = false;
-        a.volume = Math.min(1, voz[id] != null ? voz[id] : 1);
+        a.volume = Math.min(1, voz[id] != null ? voz[id] : 0.8);
       }
 
       audios[id] = a;
@@ -532,6 +596,7 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       if ((pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') && audioAcked[id] !== 'webrtc') {
         audioAcked[id] = 'webrtc';
         tx({ t: 'rtc_ok', to: id, mode: 'webrtc' });
+        render();
       }
     };
 
@@ -553,13 +618,23 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       try { sources[id].disconnect(); } catch (e) {}
       delete sources[id];
     }
+    if (inputNodes[id]) {
+      try { inputNodes[id].disconnect(); } catch (e) {}
+      delete inputNodes[id];
+    }
+    if (filters[id]) {
+      for (var fi = 0; fi < filters[id].length; fi++) {
+        try { filters[id][fi].disconnect(); } catch (e) {}
+      }
+      delete filters[id];
+    }
     if (gains[id]) {
       try { gains[id].disconnect(); } catch (e) {}
       delete gains[id];
     }
-    if (compressors[id]) {
-      try { compressors[id].disconnect(); } catch (e) {}
-      delete compressors[id];
+    if (shapers[id]) {
+      try { shapers[id].disconnect(); } catch (e) {}
+      delete shapers[id];
     }
     if (analysers[id]) {
       try { analysers[id].disconnect(); } catch (e) {}
@@ -567,6 +642,7 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     }
     delete wsPlayNext[id];
     delete audioAcked[id];
+    delete activeTransport[id];
     delete pendingIce[id];
   }
 
@@ -613,7 +689,7 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
       if (m.k === 'voz') {
         voz[m.id] = m.v;
         if (gains[m.id]) {
-          gains[m.id].gain.value = m.v * VOICE_GAIN_BOOST;
+          gains[m.id].gain.value = m.v;
         } else if (audios[m.id]) {
           audios[m.id].volume = Math.min(1, m.v);
         }
@@ -624,6 +700,18 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
     },
     aud: function (m) {
       var id = String(m.from);
+      var pc = peers[id];
+      var st = pc ? pc.iceConnectionState : '';
+      // Exclusividade mútua: evita eco duplo quando WebRTC já está conectado
+      if (activeTransport[id] === 'webrtc' && (st === 'connected' || st === 'completed')) {
+        return;
+      }
+      if (sources[id]) {
+        try { sources[id].disconnect(); } catch (e) {}
+        delete sources[id];
+      }
+      activeTransport[id] = 'ws';
+
       var graph = ensureSingerGraph(id);
       if (!graph || !audioCtx || !m.d) return;
       try {
@@ -640,20 +728,19 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
           if (s16 >= 32768) s16 -= 65536;
           ch[i] = s16 / 32768;
         }
-        var nowT = audioCtx.currentTime;
-        var startT = wsPlayNext[id] || 0;
-        if (startT < nowT || startT > nowT + 0.35) {
-          startT = nowT + 0.06;
-        }
+        var sched = dsp
+          ? dsp.scheduleWsPlayback(audioCtx.currentTime, wsPlayNext[id] || 0, buf.duration, 0.025, 0.11)
+          : { startT: audioCtx.currentTime + 0.025, nextPlayT: audioCtx.currentTime + 0.025 + buf.duration };
         var src = audioCtx.createBufferSource();
         src.buffer = buf;
-        src.connect(graph.gain);
-        src.start(startT);
-        wsPlayNext[id] = startT + buf.duration;
+        src.connect(graph.input);
+        src.start(sched.startT);
+        wsPlayNext[id] = sched.nextPlayT;
 
         if (audioAcked[id] !== 'ws') {
           audioAcked[id] = 'ws';
           tx({ t: 'rtc_ok', to: id, mode: 'ws' });
+          render();
         }
       } catch (err) {}
     },
@@ -673,7 +760,10 @@ html,body{margin:0;height:100%;background:#1a1033;color:#f5ecff;font:28px/1.3 sa
           var SessionDesc = window.RTCSessionDescription || window.webkitRTCSessionDescription;
           return pc.setRemoteDescription(new SessionDesc(d.sdp))
             .then(function () { return pc.createAnswer(); })
-            .then(function (a) { return pc.setLocalDescription(a); })
+            .then(function (a) {
+              var tuned = (dsp && a && a.sdp) ? { type: a.type, sdp: dsp.optimizeOpusSdp(a.sdp) } : a;
+              return pc.setLocalDescription(tuned);
+            })
             .then(function () {
               tx({ t: 'sig', to: from, data: { sdp: pc.localDescription } });
               var queue = pendingIce[from] || [];

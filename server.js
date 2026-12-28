@@ -24,6 +24,7 @@ const FILES = {
   '/tv': ['public/tv.html', 'text/html; charset=utf-8'],
   '/vendor/qrcode.js': ['public/vendor/qrcode.js', 'text/javascript'],
   '/vendor/scoring.js': ['public/vendor/scoring.js', 'text/javascript'],
+  '/vendor/audio-dsp.js': ['public/vendor/audio-dsp.js', 'text/javascript'],
 };
 
 const TV_GRACE_PERIOD_MS = process.env.TV_GRACE_PERIOD ? Number(process.env.TV_GRACE_PERIOD) : 1000;
@@ -142,6 +143,10 @@ wss.on('connection', ws => {
       return;
     }
 
+    if (m.t === 'ping') {
+      return send(ws, { t: 'pong', ts: Number(m.ts) || 0 });
+    }
+
     if (!room) {
       if (m.t === 'host') {
         const reqRoom = typeof m.room === 'string' && /^[A-Z0-9]{4}$/i.test(m.room.trim())
@@ -250,7 +255,7 @@ wss.on('connection', ws => {
       send(room.tv, { t: 'aud', from: id, d: m.d, sr });
     } else if (m.t === 'vol') {
       if (m.k === 'voz') {
-        const v = Math.min(1.5, Math.max(0, Number(m.v) || 0));
+        const v = Math.min(1.2, Math.max(0, Number(m.v) || 0));
         send(room.tv, { t: 'vol', id, k: 'voz', v });
       } else if (m.k === 'musica') {
         room.musicaVol = clamp(m.v);

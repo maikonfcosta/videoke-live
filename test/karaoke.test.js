@@ -109,7 +109,10 @@ describe('Servidor HTTP e Arquivos Estáticos', () => {
     assert.ok(text.includes('CLOUD_WS_URL'), 'Deve conter fallback para gateway da nuvem');
     assert.ok(text.includes('startWsAudioFallback'), 'Deve conter fallback automático de áudio via WebSocket');
     assert.ok(text.includes('id="mic-meter"'), 'Deve exibir medidor visual do microfone');
-    assert.ok(text.includes('autoGainControl: true'), 'Deve ativar ganho automático na captura do celular');
+    assert.ok(text.includes('autoGainControl: false'), 'Deve desativar AGC para evitar microfonia');
+    assert.ok(text.includes('echoCancellation: false'), 'Deve desativar AEC local para evitar artefatos e latência');
+    assert.ok(text.includes('id="gate-preset"'), 'Deve exibir seletor anti-microfonia');
+    assert.ok(text.includes('/vendor/audio-dsp.js'), 'Deve carregar módulo DSP anti-microfonia e baixa latência');
   });
 
   test('Rota /tv responde 200 com HTML da TV, QR Code Zero-Delay, Multi-STUN, WebAudio, fallback PCM e ES5 estrito', async () => {
@@ -129,8 +132,12 @@ describe('Servidor HTTP e Arquivos Estáticos', () => {
     assert.ok(text.includes('stun.cloudflare.com'), 'Deve conter servidor STUN da Cloudflare para travessia NAT');
     assert.ok(text.includes('CLOUD_WS_URL'), 'Deve conter fallback para gateway da nuvem');
     assert.ok(text.includes('/vendor/scoring.js'), 'Deve carregar motor de pontuação vocal');
+    assert.ok(text.includes('/vendor/audio-dsp.js'), 'Deve carregar módulo DSP anti-microfonia');
     assert.ok(text.includes('ensureSingerGraph'), 'Deve rotear voz pelo grafo WebAudio até ctx.destination');
     assert.ok(text.includes('rtc_ok'), 'Deve confirmar recepção de áudio para o celular');
+    assert.ok(text.includes('activeTransport'), 'Deve garantir exclusividade mútua WebRTC vs WS');
+    assert.ok(text.includes('playoutDelayHint'), 'Deve reduzir jitter buffer do WebRTC');
+    assert.ok(text.includes('optimizeOpusSdp'), 'Deve otimizar Opus SDP para baixa latência');
     const scriptMatch = text.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/body>/);
     assert.ok(scriptMatch && scriptMatch[1], 'Deve conter script inline da TV');
     assert.equal(/\basync\b|\bawait\b|=>/.test(scriptMatch[1]), false, 'Script da TV não pode usar async/await/arrow (SPEC.md)');
@@ -146,6 +153,14 @@ describe('Servidor HTTP e Arquivos Estáticos', () => {
     const res = await fetch(`${baseUrl}/vendor/scoring.js`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/javascript/);
+  });
+
+  test('Rota /vendor/audio-dsp.js responde 200 em ES5 estrito', async () => {
+    const res = await fetch(`${baseUrl}/vendor/audio-dsp.js`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/javascript/);
+    const text = await res.text();
+    assert.equal(/\basync\b|\bawait\b|=>|\bconst\b|\blet\b/.test(text), false, 'audio-dsp.js deve permanecer em ES5 estrito');
   });
 
   test('Rota de assets responde com MIME type correto para imagens SVG e GIF', async () => {
@@ -464,5 +479,20 @@ describe('Cenários de Aceitação do Karaokê Web', () => {
 
     tvWs.close();
     phoneWs.close();
+  });
+
+  test('Cenário 11: WebSocket responde ping com pong preservando timestamp para cálculo de RTT', async () => {
+    // Arrange
+    const ws = new WebSocket(wsUrl);
+    await new Promise(resolve => ws.on('open', resolve));
+    const ts = 1735390000123;
+
+    // Act
+    ws.send(JSON.stringify({ t: 'ping', ts }));
+    const pong = await waitForMessage(ws, m => m.t === 'pong');
+
+    // Assert
+    assert.equal(pong.ts, ts);
+    ws.close();
   });
 });
