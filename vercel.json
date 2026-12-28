@@ -5,6 +5,7 @@
     { "source": "/tv", "destination": "/tv.html" },
     { "source": "/vendor/qrcode.js", "destination": "/vendor/qrcode.js" },
     { "source": "/vendor/scoring.js", "destination": "/vendor/scoring.js" },
+    { "source": "/vendor/audio-dsp.js", "destination": "/vendor/audio-dsp.js" },
     { "source": "/favicon.ico", "destination": "/assets/favicon.svg" }
   ]
 }
